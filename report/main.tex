@@ -1,0 +1,797 @@
+\documentclass[12pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage{xurl}
+\usepackage[hidelinks]{hyperref}
+\usepackage{cite}
+\graphicspath{{../figures/}}
+\input{numbers.tex}
+\setlength{\parskip}{4pt}
+\setlength{\emergencystretch}{3em}
+\captionsetup{font=small}
+\newcommand{\dd}{\mathrm{d}}
+
+\title{\textbf{Position Control of a Bipedal Wheeled Robot\\with a Single Common Wheel-Speed Input}\\[4pt]
+\large MAE 506 Course Project: complete analysis, calculations and simulation results}
+\author{Team: [names]\\Arizona State University}
+\date{November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We model, analyze and control the pitch-plane balance and forward position of a bipedal
+wheeled (wheel-legged) robot whose SolidWorks assembly was supplied as a STEP file. The
+legs are held at their CAD configuration and both hub-motor wheels receive the same speed
+command, so the plant is single-input single-output: the input is the commanded common
+wheel speed $n_c$ in rpm and the output is the forward position $x$. Mass properties are
+extracted from the \nsolids{} solids of the CAD model (total mass \mtot{} kg, body COM
+\lcom{} mm above the axle). The linearized plant is fourth order with poles at
+$0,\ \pm\pun,\ -20$ s$^{-1}$ and a right-half-plane zero at $+\znmp$ s$^{-1}$; it is
+controllable, observable from $x$, but not observable from the pitch angle alone. Because
+the unstable pole and the non-minimum-phase zero almost coincide, any controller that
+measures only $x$ must have a sensitivity peak of at least \Msbound{}. We design pole
+placement (Bass-Gura), LQR, and LQR with integral action, plus two observers, and verify
+them on a higher-fidelity 2-DOF model with a field-oriented-control (FOC) speed loop,
+torque and speed saturation, sensor noise, Hall-sensor quantization and a 200 Hz discrete
+implementation. The LQR with integral action and an observer that uses position and IMU
+pitch tracks a 1.5 m move with \sFrms{} cm RMS error, rejects a 30 N push, removes the
+offset caused by an unmodeled payload, and recovers from rest at initial tilts up to \sHLQR$^\circ$.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%=====================================================================
+\section{Introduction}
+%=====================================================================
+\textbf{Problem.} Wheel-legged robots such as Ascento \cite{klemm2019ascento} combine the
+efficiency of wheels with legs that can change height or jump. Whatever the legs do, the
+robot is an inverted pendulum on wheels \cite{grasser2002joe}: it falls unless the wheels
+are driven continuously to keep the center of mass (COM) above the contact point. We want
+the robot to (i) balance, (ii) drive to a commanded forward position and stop there,
+(iii) reject pushes and model errors, using only one actuator command.
+
+\textbf{System.} The robot (Fig.~\ref{fig:cad}) has two 10 inch hoverboard hub-motor wheels,
+two articulated legs driven by MyActuator RMD-X8 actuators through timing belts and supported
+by gas springs, a Zotac mini PC, a 36 V Li-ion battery, a 2D lidar and a sliding module on
+MGN12 rails. Hub motors of this type are usually run by an FOC driver in speed mode, where a
+closed-loop controller tracks the commanded wheel speed and rejects load torque
+\cite{feru_foc}. This is why the control input in this project is a wheel speed in rpm and not
+a torque or a voltage.
+
+\textbf{Scope and assumptions.}
+\begin{itemize}\setlength\itemsep{0pt}
+\item Planar motion: both wheels receive the \emph{same} speed command (no turning), so only
+the pitch plane matters.
+\item Legs locked in the CAD configuration: the leg actuators hold their joints, so the body,
+legs and electronics form one rigid body that pitches about the wheel axle.
+\item Rolling without slipping on flat ground.
+\item SISO plant: input $u = n_c$ [rpm], output $y = x$ [m] (forward position).
+\item Methods from the course (state space, linearization, controllability and observability,
+Lyapunov and BIBO stability, state feedback with $u=-Kx+Gr$, Bass-Gura pole placement,
+observers, LQR) \cite{mae506notes}, plus integral action, loop-transfer-style observer
+tuning and robustness margins, which go beyond the course.
+\item Python is used for everything (numpy, scipy, python-control \cite{fuller2021}, gmsh
+\cite{geuzaine2009}).
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{cad_views.png}
+\caption{CAD model from the supplied STEP file (\nsolids{} solids), rendered by
+\texttt{cad\_render.py}. Y is up, X is the wheel axle, +Z is forward (lidar and front plate).}
+\label{fig:cad}
+\end{figure}
+
+%=====================================================================
+\section{Modeling}
+%=====================================================================
+\subsection{Mass properties from the CAD model}
+\texttt{cad\_mass\_properties.py} imports the STEP assembly with gmsh (OpenCASCADE kernel)
+and reads, for every solid, its volume, centroid and unit-density inertia tensor about its
+centroid. A STEP file carries geometry but no materials, so each solid gets a mass:
+off-the-shelf parts get a datasheet or estimated mass spread uniformly over their CAD volume
+(hub wheel 3.6 kg each, RMD-X8 0.71 kg each \cite{robotshop_rmdx8}, battery 1.05 kg, PC
+1.0 kg, ...). All other parts get a density from their name: steel 7850 kg/m$^3$ (rails, lead
+screw, bearings, gas springs), aluminium 2700 (pulleys, axles), rubber 1200 (belts) and
+3D-printed PLA with an effective density of 700 kg/m$^3$ (about 4 walls and 30\% infill).
+A useful check: the 600 mm MGN12 rails come out at 0.40 kg each with steel density, which is
+what such a rail weighs (about 0.65 kg/m). Table~\ref{tab:mass} groups the result.
+
+\begin{table}[H]
+\centering\small
+\input{masstable.tex}
+\caption{Mass budget computed from the CAD solids (generated by \texttt{export\_numbers.py}).}
+\label{tab:mass}
+\end{table}
+
+The robot is split into two rigid bodies: the two wheels (they rotate about the axle) and the
+\emph{body} (everything else, legs locked). The parallel axis theorem gives the body inertia
+about its own COM. In the CAD pose the body COM is \comh{} mm above and \comz{} mm behind the
+axle, so when the robot balances it sits \cadoff$^\circ$ further forward than drawn in the
+CAD. The model angle $\theta$ is measured from this balanced pose.
+
+\begin{table}[H]
+\centering\footnotesize
+\begin{tabular}{llrl}
+\toprule
+Symbol & Meaning & Value & Source \\
+\midrule
+$M$ & body mass (all but wheels) & \Mbody{} kg & CAD + densities \\
+$m_w$ & mass of both wheels & \mw{} kg & estimate \\
+$r$ & wheel radius & \rw{} mm & CAD \\
+$l$ & axle to body COM & \lcom{} mm & CAD \\
+$I_b$ & body pitch inertia about its COM & \Ib{} kg m$^2$ & CAD \\
+$I_w$ & both wheels about the axle & \Iw{} kg m$^2$ & CAD \\
+$g$ & gravity & 9.81 m/s$^2$ & \\
+$\tau_m$ & FOC speed-loop time constant & \taum{} ms & assumed \\
+$n_{\max}$ & wheel speed limit & \nmax{} rpm (\vmax{} m/s) & assumed \\
+$\tau_{\max}$ & torque limit, both motors & \taumax{} N m & assumed \\
+\midrule
+$a=(M+m_w)r^2+I_w$ & wheel-side inertia & \pa{} kg m$^2$ & derived\\
+$J=I_b+Ml^2$ & body inertia about the axle & \pJ{} kg m$^2$ & derived\\
+$J_c=a+2Mrl+J$ & robot about the contact point & \pJc{} kg m$^2$ & derived\\
+$b=a+Mrl$ & wheel-to-pitch coupling & \pb{} kg m$^2$ & derived\\
+$Mgl$ & gravity stiffness & \mgl{} N m & derived\\
+\bottomrule
+\end{tabular}
+\caption{Model parameters.}
+\label{tab:params}
+\end{table}
+
+\subsection{Variables and free-body description}
+Figure~\ref{fig:schem} defines the variables. $x$ is the forward position of the axle,
+$\varphi$ the absolute wheel angle ($x=r\varphi$, no slip), $\theta$ the body pitch from vertical
+(positive = leaning forward), and $\alpha=\varphi-\theta$ the angle of the wheel relative to the
+body. The hub motor's stator is fixed to the leg and its rotor to the wheel, so the motor
+torque $\tau$ acts on the wheel and $-\tau$ acts on the body, and its Hall sensors measure
+$\dot\alpha$, not $\dot\varphi$.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.55\linewidth]{schematic}
+\caption{Planar model and all variables.}
+\label{fig:schem}
+\end{figure}
+
+\subsection{Equations of motion (Lagrange)}
+With the body COM at $(x+l\sin\theta,\ r+l\cos\theta)$ the kinetic and potential energies are
+\begin{align}
+T &= \tfrac12 (M+m_w)\dot x^2 + \tfrac12 I_w\dot\varphi^2 + M l\cos\theta\,\dot x\dot\theta
+     + \tfrac12 (I_b+Ml^2)\dot\theta^2
+   = \tfrac12 a\dot\varphi^2 + Mrl\cos\theta\,\dot\varphi\dot\theta + \tfrac12 J\dot\theta^2,\\
+V &= Mgl\cos\theta .
+\end{align}
+Lagrange's equations with the generalized forces of the motor torque give
+\begin{align}
+a\ddot\varphi + Mrl\left(\cos\theta\,\ddot\theta - \sin\theta\,\dot\theta^2\right) &= \tau, \label{eq:phi}\\
+Mrl\cos\theta\,\ddot\varphi + J\ddot\theta - Mgl\sin\theta &= -\tau. \label{eq:th}
+\end{align}
+
+\textbf{Actuator model (the input).} The FOC driver in speed mode regulates the relative
+wheel speed to the command, $\dot\alpha \to \kappa n_c$ with $\kappa = 2\pi/60$ rad/s per rpm.
+For design we model the closed speed loop as a first-order lag,
+\begin{equation}
+\ddot\alpha = \frac{\kappa n_c - \dot\alpha}{\tau_m}. \label{eq:servo}
+\end{equation}
+The motor torque is internal to the robot, so adding (\ref{eq:phi}) and (\ref{eq:th})
+eliminates it. Substituting $\ddot\varphi=\ddot\alpha+\ddot\theta$ gives the pitch dynamics
+driven by the relative wheel acceleration:
+\begin{equation}
+\boxed{\;J_c(\theta)\,\ddot\theta = Mgl\sin\theta + Mrl\sin\theta\,\dot\theta^2
+ - \left(a+Mrl\cos\theta\right)\ddot\alpha,\qquad J_c(\theta)=a+2Mrl\cos\theta+J\;}
+\label{eq:nl}
+\end{equation}
+$J_c(0)$ is the inertia of the whole robot about the ground contact point. This gives a
+sanity check: with the motor locked ($\ddot\alpha=0$) the robot falls like a rigid body
+rolling about its contact point.
+
+\textbf{State-space form.} With state $\mathbf{s}=[x,\ v,\ \theta,\ \omega]^T$ ($v=\dot x$,
+$\omega=\dot\theta$) we have $\dot\alpha = v/r-\omega$, and (\ref{eq:servo}), (\ref{eq:nl}) and
+$\dot v = r(\ddot\alpha+\ddot\theta)$ give the nonlinear model $\dot{\mathbf s}=f(\mathbf s,n_c)$
+implemented in \texttt{model.design\_rhs}.
+
+\subsection{Equilibrium and linearization}
+$f(\mathbf s,n_c)=0$ requires $v=\omega=0$, $\sin\theta=0$ and $n_c=0$. The upright rest
+$\mathbf s^*=0,\ n_c^*=0$ (for any $x$) is the operating point. The Jacobians at $\mathbf s^*$
+(Lecture 6) are
+\begin{equation}
+A=\begin{bmatrix}0&1&0&0\\
+0& -\frac{1}{\tau_m}+\frac{b}{J_c\tau_m} & \frac{rMgl}{J_c} & \frac{r}{\tau_m}-\frac{rb}{J_c\tau_m}\\
+0&0&0&1\\
+0& \frac{b}{rJ_c\tau_m} & \frac{Mgl}{J_c} & -\frac{b}{J_c\tau_m}\end{bmatrix},\quad
+B=\begin{bmatrix}0\\ \frac{r\kappa}{\tau_m}\left(1-\frac{b}{J_c}\right)\\0\\ -\frac{b\kappa}{J_c\tau_m}\end{bmatrix},\quad
+C=\begin{bmatrix}1&0&0&0\end{bmatrix},\ D=0.
+\end{equation}
+Numerically,
+\begin{equation}
+A=\Amat,\qquad B=\Bmat .
+\end{equation}
+The analytic Jacobian agrees with a central finite-difference Jacobian of the nonlinear model
+to $\lindA$. Note the sign of $B_4<0$: commanding the wheels forward pitches the body
+backward, the reaction that makes balancing non-trivial.
+
+\subsection{Transfer functions}
+Taking Laplace transforms of the linearized (\ref{eq:servo}) and (\ref{eq:nl}) gives
+\begin{equation*}
+\mathcal A(s)=\frac{\kappa N_c(s)}{s(\tau_m s+1)},\qquad
+\Theta(s)=-\frac{b s^2}{J_c s^2-Mgl}\,\mathcal A(s),\qquad X(s) = r\left(\mathcal A(s)+\Theta(s)\right),
+\end{equation*}
+so that
+\begin{align}
+G_x(s)=\frac{X(s)}{N_c(s)} &= \frac{\kappa r\left[(J_c-b)s^2 - Mgl\right]}{s\,(\tau_m s+1)\,(J_c s^2-Mgl)}
+ = \frac{\numx\, s^2 - \numxb}{s(0.05s+1)(\pJc s^2-\mgl)}\ \ \frac{\text{m}}{\text{rpm}},\\
+G_\theta(s)=\frac{\Theta(s)}{N_c(s)} &= \frac{-\kappa b\, s}{(\tau_m s+1)(J_c s^2-Mgl)} .
+\end{align}
+Poles: $s=0$ (integrator: wheel speed integrates to position), $s=-1/\tau_m=-20$, and
+$s=\pm p$ with $p=\sqrt{Mgl/J_c}=\pun$ s$^{-1}$. Zeros of $G_x$: $s=\pm z$ with
+$z=\sqrt{Mgl/(J_c-b)}=\znmp$ s$^{-1}$. Since $J_c-b=J+Mrl$, $z$ is the ``pendulum frequency'' of the
+body about the axle when the wheel's absolute angle is held fixed. A state-space
+\texttt{ss2tf} conversion of $(A,B,C,D)$ gives the same polynomials
+(\texttt{results/analysis.json}).
+
+\subsection{Truth model used for validation}
+To check that the simplifications do not decide the result, all closed-loop tests run on a
+higher-fidelity \emph{truth model} (\texttt{model.truth\_rhs}):
+the full 2-DOF equations (\ref{eq:phi})-(\ref{eq:th}) with viscous rolling loss
+(\croll{} N m s/rad), driven by the torque of an FOC speed PI loop
+$\tau=\mathrm{sat}_{\pm\taumax}\!\left(K_p(\kappa n_c-\dot\alpha)+K_i\!\int(\kappa n_c-\dot\alpha)\right)$
+with anti-windup. $K_p = I_{\mathrm{eff}}/\tau_m=\Kpspeed$ N m s/rad, where
+$I_{\mathrm{eff}}=\Ieff$ kg m$^2$ is the inertia seen by the motor when the body is free, and
+$K_i=\Kispeed$ N m/rad. Here the body reaction disturbs the speed loop and the torque saturates,
+neither of which the design model includes. The command is limited to $\pm\nmax$ rpm.
+
+%=====================================================================
+\section{Analysis of System Properties}
+%=====================================================================
+\subsection{Stability}
+\textbf{Internal stability (Lectures 18 and 19).} The eigenvalues of $A$ are
+$-20$, $-\pun$, $0$ and $+\pun$. One eigenvalue has a positive real part, so the upright equilibrium
+is \emph{unstable}; the eigenvalue at 0 is the neutral position mode (the robot can rest
+anywhere). A tilt grows like $e^{pt}$ and doubles every $\ln 2/p=\Tdouble$ s. In the nonlinear
+model a 2$^\circ$ initial tilt with $n_c=0$ passes 30$^\circ$ after \tfall{} s
+(Fig.~\ref{fig:fall}).
+
+\textbf{Lyapunov (Lecture 21).} For $A^TP+PA=-Q$ to have a unique solution we need
+$\lambda_i+\lambda_j\neq 0$ for all pairs. Here $\lambda=\pm p$ and $\lambda=0$ violate this, so no
+quadratic Lyapunov function exists for the open loop, consistent with instability.
+
+\textbf{BIBO (Lectures 21 and 22).} $G_x(s)$ has poles at $0$ and $+p$, so it is not BIBO stable:
+a bounded speed command (even zero, with a small disturbance) gives an unbounded response.
+
+\textbf{Phase portrait (Lecture 20).} With the motor holding the wheel ($\ddot\alpha=0$) the pitch
+dynamics are a saddle (Fig.~\ref{fig:phase}, left). Trajectories approach along the stable
+eigenvector $\omega=-p\theta$ and leave along $\omega=+p\theta$.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.62\linewidth]{openloop_fall}
+\caption{Open loop: released at $2^\circ$ the robot falls; linear and nonlinear models agree
+until the angle becomes large.}
+\label{fig:fall}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{phase_portrait}
+\caption{Left: open-loop saddle at the upright equilibrium. Right: closed-loop trajectories
+(LQR, Section~\ref{sec:lqr}) of the nonlinear model from 18 initial conditions, all returning
+to the origin.}
+\label{fig:phase}
+\end{figure}
+
+\subsection{Controllability}
+The controllability matrix (Lectures 9 to 11)
+\begin{equation}
+\mathcal P=\begin{bmatrix}B & AB & A^2B & A^3B\end{bmatrix}=\Pctrb
+\end{equation}
+has rank 4 ($\det\mathcal P=\ctrbdet$), so the system is controllable: a single common wheel
+speed can steer position, velocity, pitch and pitch rate. The condition number is $\ctrbcond$,
+mostly a scaling effect (rpm against radians). The finite-horizon controllability Gramian
+$W(0,1)$ has eigenvalues from $\gramcmin$ to $\gramcmax$, all positive.
+
+\textbf{Controller canonical form (Lecture 12).} The characteristic polynomial is
+$\det(sI-A)=s^4+\cpa s^3-\cpb s^2-\cpc s$, so with $x=Tz$, $T=\mathcal P\,\mathcal P_c^{-1}$:
+\begin{equation}
+A_c=T^{-1}AT=\Accf,\qquad B_c=\begin{bmatrix}0&0&0&1\end{bmatrix}^T,
+\end{equation}
+($\max|T^{-1}AT-A_c|=\ccfcheck$). The negative coefficients already show that the open loop is
+unstable (Routh: all coefficients of a Hurwitz polynomial are positive). The CCF is also the
+basis of the Bass-Gura design below.
+
+\subsection{Observability}
+\textbf{Rank tests (Lectures 13 to 16)} for several possible single measurements and one
+two-sensor option:
+\begin{table}[H]
+\centering\small
+\begin{tabular}{lcl}
+\toprule
+Output & rank $\mathcal O$ & interpretation\\
+\midrule
+$y=x$ (position, odometry) & 4 & observable \\
+$y=v$ & 3 & $x$ unobservable \\
+$y=\theta$ (IMU pitch) & 3 & $x$ unobservable \\
+$y=\omega$ (gyro) & 3 & $x$ unobservable \\
+$y=\dot\alpha$ (Hall speed only) & 1 & only $\dot\alpha$ observable \\
+$y=[x,\ \theta]$ (odometry + IMU) & 4 & observable \\
+\bottomrule
+\end{tabular}
+\end{table}
+For $y=x$, $\mathcal O=\Ox$ is non-singular. For $y=\theta$ the null space of $\mathcal O$ is
+$\mathrm{span}\{[1,0,0,0]^T\}$: shifting the robot along the floor changes nothing in the pitch
+dynamics (translation invariance), so position can never be reconstructed from inertial
+sensors alone. $\dot\alpha$ alone carries even less information, because under the speed loop
+(\ref{eq:servo}) it depends only on $n_c$.
+
+\textbf{Minimal realizations (Lecture 17).} $G_\theta(s)$ is third order: the integrator pole
+at $s=0$ is cancelled by the zero at $s=0$. This is exactly the unobservable position mode
+(the rank of $\mathcal O\mathcal P$ for $y=\theta$ is 3). $G_x(s)$ has no pole-zero cancellation
+and $\mathrm{rank}(\mathcal O\mathcal P)=4$, so $(A,B,C)$ with $y=x$ is a minimal realization,
+consistent with it being both controllable and observable.
+
+\textbf{Degree of observability (Lecture 17 Gramian).} Rank says yes or no; the Gramian
+$M(0,T)=\int_0^T e^{A^Tt}C^TCe^{At}\dd t$ says how well. For $y=x$ its smallest eigenvalue over
+1 s is $\gramxmin$ against a largest of $\gramxmax$ (ratio $\obsxcond$). The unstable eigenvector
+is $v_u\approx[\,-0.036,\ -0.116,\ -0.291,\ -0.949\,]$: the unstable mode is almost
+\emph{pure pitch}, and its component in $x$ is only $\modex$. Adding the IMU pitch raises the
+smallest Gramian eigenvalue twenty-fold to $\gramxtmin$ (Fig.~\ref{fig:gram}). We come back
+to this in Section~\ref{sec:limit}.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.62\linewidth]{obs_gramian}
+\caption{Eigenvalues of the 1 s observability Gramian. With $y=\theta$ one eigenvalue is zero
+(position unobservable).}
+\label{fig:gram}
+\end{figure}
+
+\subsection{Poles, zeros and frequency response}
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{pzmap}\\
+\includegraphics[width=0.62\linewidth]{pz_zoom}
+\caption{Poles and zeros. $G_x$ has an unstable pole at $+\pun$ and a non-minimum-phase zero at
+$+\znmp$, very close to each other.}
+\label{fig:pz}
+\end{figure}
+The RHP zero makes the position response non-minimum phase: to move forward the robot must
+first lean forward, and to lean forward the wheels must first roll \emph{backward}. Every step
+response below starts with a small reverse motion (undershoot); no controller can remove it.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.75\linewidth]{bode}
+\caption{Bode plot of $G_x$ and $G_\theta$. At low frequency $G_x\approx\kappa r/s$ (an
+integrator: wheel speed to distance).}
+\label{fig:bode}
+\end{figure}
+
+\textbf{Root locus: why classical P control fails.} Feeding position back with a constant gain,
+$n_c=\mp kx$, leaves a closed-loop pole in the right half plane for every $k>0$ and for both
+signs (Fig.~\ref{fig:rl}). The RHP pole at $p$ is attracted by the RHP zero at $z$ next to
+it, so the branch never crosses into the left half plane. State feedback is needed.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{rootlocus}
+\caption{Root locus for proportional position feedback, both signs. A branch stays in the RHP
+for all gains.}
+\label{fig:rl}
+\end{figure}
+
+\subsection{A fundamental limitation of position-only feedback}\label{sec:limit}
+For a SISO plant with a real RHP pole $p$ and a real RHP zero $z$, every stabilizing LTI
+controller that uses only the plant output satisfies
+\cite{skogestad2005,astrom2008}
+\begin{equation}
+\|S\|_\infty \;\ge\; \left|\frac{z+p}{z-p}\right| = \frac{\znmp+\pun}{\znmp-\pun}=\Msbound .
+\end{equation}
+A sensitivity peak of \Msbound{} means the Nyquist curve passes within $1/\Msbound=0.05$ of the
+critical point: a 5\% change in loop gain, or a few degrees of phase, could destabilize the
+robot. This is a property of the robot and its sensor, not of any design method. It has a
+clear practical consequence: \emph{the controller must also measure pitch} (IMU), so that it is
+no longer limited to the output $x$. Section~\ref{sec:observer} shows both cases.
+
+%=====================================================================
+\section{Controller Design}
+%=====================================================================
+\textbf{Specifications} for a 1 m position step (linear design model): settling time (2\%)
+$\le 4$ s, overshoot $\le 5\%$, peak wheel command $\le 250$ rpm (limit \nmax), peak pitch
+$\le 15^\circ$, zero steady-state error, and a stability margin that tolerates the
+modeling errors of Section 2.6.
+
+\subsection{Pole placement with Bass-Gura (Lectures 22 to 25)}
+We choose a dominant second-order pair from the step specifications (Lecture 24):
+\[
+\zeta=\zetad,\ \ \omega_n=\wn\text{ rad/s}\ \Rightarrow\ t_s\approx\frac{4}{\zeta\omega_n}=2.5\text{ s},\ \ 
+\%OS=100\,e^{-\pi\zeta/\sqrt{1-\zeta^2}}=1.5\%,
+\]
+and two faster real poles at $-6$ and $-8$ (about 4 times the dominant decay rate, so the
+dominant-pole approximation of Lecture 25 holds). Desired poles: $\polesPP$. In the CCF
+the gain is $K_c=[\alpha_4-a_4,\ \alpha_3-a_3,\ \alpha_2-a_2,\ \alpha_1-a_1]$ and $K=K_cT^{-1}$
+(Bass-Gura). This gives
+\begin{equation}
+K_{pp}=\KPP,\qquad G=-\frac{1}{C(A-BK)^{-1}B}=\GPP .
+\end{equation}
+The result matches \texttt{control.place} to $10^{-11}$. For this plant $G=K_1$, so
+$u=-Kx+Gr$ is simply feedback on the position error $x-r$.
+
+\subsection{LQR (Lecture 26)}\label{sec:lqr}
+Weights from Bryson's rule \cite{bryson1975}: $Q=\mathrm{diag}(1/x_{\max}^2,\dots)$,
+$R=1/u_{\max}^2$ with $x_{\max}=\brx$ m, $v_{\max}=\brv$ m/s, $\theta_{\max}=\brth^\circ$,
+$\omega_{\max}=\brom$ rad/s, $u_{\max}=\bru$ rpm. Solving the algebraic Riccati equation:
+\begin{equation}
+K_{lqr}=\KLQR,\qquad G=\GLQR,
+\end{equation}
+with closed-loop poles $\polesLQR$.
+LQR guarantees a phase margin of at least $60^\circ$ and a gain margin of $[0.5,\infty)$ at the
+plant input when the full state is fed back \cite{skogestad2005}. Here we get
+$[\LQRklow,\infty)$.
+
+\subsection{Integral action (beyond the course)}
+The feedforward $G$ only removes steady-state error if the model is exact. To make the
+position error go to zero under constant disturbances and model errors (a payload shifting
+the COM, Section~\ref{sec:payload}), we add $\xi=\int(r-x)\dd t$ and solve the LQR for the
+augmented system $[\mathbf s;\xi]$ with $q_\xi=\qi$:
+\begin{gather}
+u=-K_x\mathbf s-K_\xi\xi+K_r r,\qquad \dot\xi=r-x,\\
+[K_x\ \ K_\xi]=\KLQRI,\qquad K_r=0.4K_{x,1}=\Kr .
+\end{gather}
+$K_r$ only shapes the reference response (it does not affect stability). With pure error
+feedback ($K_r=K_{x,1}$) the step overshoots by \KrfullOS\%; with $K_r=0$ there is no overshoot
+(\KrzeroOS\%) but the 2\% settling time is \KrzeroTs{} s. $K_r=0.4K_{x,1}$ gives \LQRIOS\% and
+\LQRIts{} s. Closed-loop poles: $\polesLQRI$.
+
+\subsection{Observers (Lectures 25 and 26)}\label{sec:observer}
+\textbf{Observer A (course method, $y=x$ only).} By duality, Bass-Gura on $(A^T,C^T)$ with
+observer poles $-8,-9,-10,-11$ (about 4 to 5 times faster than the controller's dominant poles) gives
+$L_A=\LOA$. The separation principle holds: the eigenvalues of the combined system are
+those of $A-BK$ together with those of $A-L_AC$.
+
+\textbf{Observer B ($y_m=[x,\ \theta]$, beyond the course).} Hall odometry and an IMU pitch
+estimate are both available on the real robot. We compute a steady-state Kalman gain with
+measurement noise $\mathrm{diag}(\sigma_x^2,\sigma_\theta^2)$, $\sigma_x=2.5$ mm, $\sigma_\theta=0.2^\circ$,
+and fictitious input noise $300BB^T$ plus small velocity and pitch-rate noise. Fictitious input
+noise is the classic way to make an observer-based loop recover the margins of full-state LQR
+\cite{doyle1979}:
+\begin{equation}
+L_B=\LOB,\qquad \text{observer poles } \polesOB .
+\end{equation}
+
+\subsection{Trajectory feedforward}
+For smooth moves we use a 7th-order position profile $x_r(t)$ (zero velocity, acceleration and
+jerk at both ends). From the linear dynamics, $(J_c-b)\ddot\theta = Mgl\,\theta-(b/r)\ddot x$, so a
+constant acceleration needs the lean $\theta_r\approx b\,\ddot x_r/(r\,Mgl)$. The controller
+regulates the error to the reference state $[x_r,\dot x_r,\theta_r,\dot\theta_r]$ and adds the
+feedforward speed $n_{ff}=(\dot\alpha_r+\tau_m\ddot\alpha_r)/\kappa$. This removes most of the lag
+that the non-minimum-phase zero would otherwise cause.
+
+\subsection{Robustness comparison}
+All margins are computed with the loop broken at the plant input (the wheel-speed command).
+The gain interval is the range of a multiplicative error $k$ on $n_c$ for which the closed loop
+stays stable (found by eigenvalue scan), $M_s=\max_\omega|1/(1+L(j\omega))|$.
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{lcccc}
+\toprule
+Design & $M_s$ & PM [deg] & gain interval $k$ & gain margins [dB]\\
+\midrule
+Pole placement & \PPMs & \PPPM & $[\PPklow,\ \PPkhigh]$ & $\PPGMlow$ / $+\PPGMhigh$\\
+LQR & \LQRMs & \LQRPM & $[\LQRklow,\ \LQRkhigh)$ & $\LQRGMlow$ / $\LQRGMhigh$\\
+LQR + integral & \LQRIMs & \LQRIPM & $[\LQRIklow,\ \LQRIkhigh)$ & $\LQRIGMlow$ / $\LQRIGMhigh$\\
+LQR + observer A ($y=x$) & \OAMs & \OAPM & $[\OAklow,\ \OAkhigh]$ & $\OAGMlow$ / $+\OAGMhigh$\\
+LQR + observer B ($y_m=[x,\theta]$) & \OBMs & \OBPM & $[\OBklow,\ \OBkhigh]$ & $\OBGMlow$ / $+\OBGMhigh$\\
+\bottomrule
+\end{tabular}
+\caption{Robustness at the plant input. Observer A respects the bound $M_s\ge\Msbound$ of
+Section~\ref{sec:limit} and tolerates only about $\pm 3\%$ gain error.}
+\label{tab:margins}
+\end{table}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{lccccc}
+\toprule
+1 m step (linear model) & $t_s$ (2\%) & overshoot & undershoot & $|n_c|_{\max}$ & $|\theta|_{\max}$\\
+\midrule
+Specification & $\le 4$ s & $\le 5\%$ & (unavoidable) & $\le 250$ rpm & $\le 15^\circ$\\
+Pole placement & \PPts{} s & \PPOS\% & \PPus{} cm & \PPumax{} rpm & \PPthmax$^\circ$\\
+LQR & \LQRts{} s & \LQROS\% & \LQRus{} cm & \LQRumax{} rpm & \LQRthmax$^\circ$\\
+LQR + integral & \LQRIts{} s & \LQRIOS\% & \LQRIus{} cm & \LQRIumax{} rpm & \LQRIthmax$^\circ$\\
+\bottomrule
+\end{tabular}
+\caption{Step-response metrics of the three state-feedback designs on the linear model; all
+meet the specifications.}
+\label{tab:specs}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.75\linewidth]{sensitivity}
+\caption{Input sensitivity of the four loops. Position-only feedback cannot get below the
+dashed bound; adding the IMU pitch brings the peak to \OBMs.}
+\label{fig:sens}
+\end{figure}
+
+\textbf{Closed-loop Lyapunov check.} For $A-BK$ the Lyapunov equation $(A-BK)^TP+P(A-BK)=-I$
+gives $P$ with eigenvalues in $[\PPlyapmin,\ \PPlyapmax]$ (pole placement) and
+$[\LQRlyapmin,\ \LQRlyapmax]$ (LQR), all positive, so $V=\mathbf s^TP\mathbf s$ certifies
+asymptotic stability of the linearized closed loop.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.75\linewidth]{cl_poles}
+\caption{Open-loop and closed-loop eigenvalues of all designs.}
+\label{fig:clpoles}
+\end{figure}
+
+\textbf{Implementation.} The controller runs at 200 Hz. The observer is discretized exactly
+(zero-order hold) and the command is sent to the driver as a saturated integer rpm.
+
+%=====================================================================
+\section{Simulation Results}
+%=====================================================================
+All results are produced by \texttt{simulate.py} on the truth model (RK4, 1 kHz) with the
+controller as a 200 Hz discrete loop. Scenarios S1 to S5 use ideal state measurement to isolate
+the control law; S6 uses the full sensor and observer chain.
+
+\subsection{S1: model validation}
+For the LQR and a 1 m step, the linear model, the nonlinear design model and the truth model
+differ by at most \sAdx{} cm in position and \sAdth$^\circ$ in pitch (Fig.~\ref{fig:s1}).
+The first-order speed-loop assumption is therefore adequate even though the truth model's
+torque saturates at \taumax{} N m for about \sBLQRtsat{} ms right after the step.
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.7\linewidth]{s1_model_validation}
+\caption{S1: linear vs nonlinear design model vs truth model (LQR).}
+\label{fig:s1}
+\end{figure}
+
+\subsection{S2: step response, three controllers}
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.74\linewidth]{s2_step_compare}
+\caption{S2: 1 m step on the truth model. All three designs roll backward first
+(non-minimum-phase zero), lean forward, then decelerate.}
+\label{fig:s2}
+\end{figure}
+\begin{table}[H]
+\centering\small
+\begin{tabular}{lcccccc}
+\toprule
+Truth model & $t_s$ (2\%) & OS & undershoot & $|n_c|_{\max}$ & $|\theta|_{\max}$ & $|\tau|_{\max}$\\
+\midrule
+Pole placement & \sBPPts{} s & \sBPPOS\% & \sBPPus{} cm & \sBPPumax{} rpm & \sBPPth$^\circ$ & \sBPPtau{} N m\\
+LQR & \sBLQRts{} s & \sBLQROS\% & \sBLQRus{} cm & \sBLQRumax{} rpm & \sBLQRth$^\circ$ & \sBLQRtau{} N m\\
+LQR + integral & \sBLQRIts{} s & \sBLQRIOS\% & \sBLQRIus{} cm & \sBLQRIumax{} rpm & \sBLQRIth$^\circ$ & \sBLQRItau{} N m\\
+\bottomrule
+\end{tabular}
+\end{table}
+Pole placement settles fastest but leans furthest (\sBPPth$^\circ$) and has the smallest margins.
+LQR uses the most wheel speed at the instant of the step (the $G r$ jump); the two LQR designs lean
+about half as much as pole placement. On the truth model the integral design overshoots by
+\sBLQRIOS\%, more than the \LQRIOS\% predicted by the linear model, because the motor torque
+saturates for \sBLQRItsat{} ms after the step. That pushes its 2\% settling time beyond the 4 s
+target, although it is inside a 5\% band after \sBLQRItsf{} s. Smooth references (S6) avoid the
+torque saturation.
+
+\subsection{S3: recovery from an initial tilt}
+Released at $\theta_0=15^\circ$ all designs recover (Fig.~\ref{fig:s3}). The robot drives
+forward under its COM by about \sCLQRdrift{} cm and comes back; the pitch is within $1^\circ$
+after \sCPPtset{} s (pole placement), \sCLQRtset{} s (LQR) and \sCLQRItset{} s (LQR + integral).
+Peak commands are \sCPPumax, \sCLQRumax{} and \sCLQRIumax{} rpm.
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.7\linewidth]{s3_tilt_recovery}
+\caption{S3: recovery from $15^\circ$.}
+\label{fig:s3}
+\end{figure}
+
+\subsection{S4: push recovery}
+A 40 N horizontal force on the body for 0.2 s (8 N s) moves the robot by at most
+\sDPPxmax{} cm (pole placement), \sDLQRxmax{} cm (LQR) and \sDLQRIxmax{} cm (LQR + integral) with
+pitch peaks of \sDPPth, \sDLQRth{} and \sDLQRIth$^\circ$ (Fig.~\ref{fig:s4}). The largest 0.2 s push
+the LQR + integral design survives is \sDFmax{} N (\sDimp{} N s).
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.7\linewidth]{s4_push}
+\caption{S4: push recovery, push interval shaded.}
+\label{fig:s4}
+\end{figure}
+
+\subsection{S5: unmodeled payload}\label{sec:payload}
+The truth model's body COM is shifted $2^\circ$ forward (for example a payload on the front
+plate) while the controller keeps the nominal model. To balance, the robot must lean back by
+$2^\circ$. With feedforward $G$ only, the equilibrium of $-K\mathbf s+Gr=0$ with $\theta=-2^\circ$
+is $x=r+(K_3/K_1)\beta$, a predicted error of \sEpred{} cm. The simulation gives \sEerrLQR{} cm.
+With integral action the error is \sEerrLQRI{} mm (Fig.~\ref{fig:s5}). This is the main reason
+for the integral design.
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.7\linewidth]{s5_payload}
+\caption{S5: COM offset. LQR with $G$ stops 20 cm short; integral action removes the error.}
+\label{fig:s5}
+\end{figure}
+
+\subsection{S6: full implementation test}
+The complete controller (LQR + integral + trajectory feedforward + observer B) runs at 200 Hz.
+Pitch is measured with $0.2^\circ$ noise, position comes from 90-count-per-revolution Hall
+odometry (\hallres{} mm per count), and commands are integers saturated at $\pm$\nmax{} rpm.
+The mission is to drive 1.5 m in 3 s, hold, take a 30 N push at 6 s, and return. Tracking error
+is \sFrms{} cm RMS (maximum \sFmaxerr{} cm, outside the push), the push moves the robot by
+\sFpush{} cm, the final error is \sFend{} cm, peak command \sFumax{} rpm, peak pitch \sFth$^\circ$,
+peak torque \sFtau{} N m. The observer's pitch estimate has \sFthest$^\circ$ RMS error, better
+than the raw $0.2^\circ$ IMU noise (Fig.~\ref{fig:s6}). The animation
+\texttt{figures/robot\_mission.mp4} shows this run with the real CAD geometry
+(snapshots in Fig.~\ref{fig:film}).
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.78\linewidth]{s6_mission}
+\caption{S6: implementation test with noise, quantization and observer B.}
+\label{fig:s6}
+\end{figure}
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{filmstrip}
+\caption{S6 snapshots drawn from the CAD silhouette.}
+\label{fig:film}
+\end{figure}
+
+\textbf{Observer A (position only).} With the same controller, observer A works on the
+\emph{design} model with ideal sensors (\sFAdesrms{} cm RMS). It \sFAmisfell{} after
+\sFAmist{} s on the design model with $\tau_m$ only 20\% slower than assumed. On the truth model
+it falls after \sFAidealt{} s even with ideal sensors, and after \sFArealt{} s with real sensors
+(Fig.~\ref{fig:s6a}). This is the $M_s\ge\Msbound$ limitation from Section~\ref{sec:limit}
+showing up in time-domain simulation.
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.72\linewidth]{s6_xonly_observer}
+\caption{Observer A: valid in theory, not usable in practice.}
+\label{fig:s6a}
+\end{figure}
+
+\subsection{S7: robustness to parameter errors}
+Varying the true speed-loop time constant from 20 to \sGtaumax{} ms (4 times the design value)
+leaves the LQR + integral loop stable. Settling time ranges from \sGtsmin{} to \sGtsmax{} s and
+peak pitch from \sGthmin$^\circ$ to \sGthmax$^\circ$ (Fig.~\ref{fig:s7}). Scaling body mass from
+50\% to 160\% and COM height from 50\% to about 140\% keeps the linear closed loop stable. The
+boundary is at COM heights about 45\% above nominal (Fig.~\ref{fig:s7map}), which matters if
+the legs are extended: the gains should then be rescheduled with leg height.
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.7\linewidth]{s7_tau_sweep}
+\caption{S7: speed-loop time constant sweep (truth model).}
+\label{fig:s7}
+\end{figure}
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.55\linewidth]{s7_param_map}
+\caption{S7: stability map over body mass and COM height (controller fixed, linear model).}
+\label{fig:s7map}
+\end{figure}
+
+\subsection{S8: region of attraction}
+A grid of initial tilts and tilt rates was simulated on the truth model with all saturations
+(Fig.~\ref{fig:roa}). From rest, the LQR recovers tilts up to \sHLQR$^\circ$ and pole placement up
+to \sHPP$^\circ$. Over the grid, \sHLQRfrac\% (LQR) and \sHPPfrac\% (pole placement) of the initial
+conditions recover. The boundary is set by the motor torque limit,
+not by the speed limit: started at \sHlimth$^\circ$, the robot \sHnotau{} when the
+\taumax{} N m torque limit is removed, but \sHnorpm{} when only the \nmax{} rpm limit is
+removed. More torque, not more top speed, would enlarge the region.
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\linewidth]{s8_roa}
+\caption{S8: initial conditions that recover (dark) or fall (light).}
+\label{fig:roa}
+\end{figure}
+
+%=====================================================================
+\section{Conclusions and Discussion}
+%=====================================================================
+\textbf{Key findings.}
+\begin{enumerate}\setlength\itemsep{1pt}
+\item With legs locked and a common wheel-speed command, the robot is a fourth-order SISO
+plant with an unstable pitch pole at $+\pun$ s$^{-1}$, a neutral position mode and the speed-loop
+pole. It is controllable and observable from position, but position is unobservable from any
+inertial measurement.
+\item $G_x$ has a RHP zero at $+\znmp$ s$^{-1}$, just above the RHP pole. The robot must roll backward
+before it can move forward, and any position-only feedback has $M_s\ge\Msbound$. Proportional
+feedback cannot stabilize it at all.
+\item State feedback (pole placement or LQR) meets all specifications. LQR has much better
+margins ($M_s=\LQRMs$, PM $\LQRPM^\circ$, gain interval $[\LQRklow,\infty)$) than pole placement
+($M_s=\PPMs$, PM $\PPPM^\circ$).
+\item Integral action removes the steady-state error caused by unmodeled payload (\sEerrLQR{} cm
+reduced to \sEerrLQRI{} mm).
+\item The course observer with $y=x$ is correct in theory but tolerates only $\pm3\%$ gain error,
+and it fails on the truth model. An observer that also uses the IMU pitch gives $M_s=\OBMs$ and
+works with noise, quantization and a 200 Hz implementation.
+\end{enumerate}
+
+\textbf{Major design decisions.}
+(i) Speed command as the input, matching how FOC hub-motor drivers are used, with a first-order
+speed-loop model validated against a torque-level truth model;
+(ii) legs locked to keep a SISO, planar problem;
+(iii) mass properties from CAD with documented material assumptions instead of guessed values;
+(iv) LQR with Bryson weights as the main design and pole placement as the course baseline;
+(v) integral action with a reference gain $K_r$ to trade overshoot against speed;
+(vi) a two-measurement observer once the limitation of position-only sensing was found;
+(vii) smooth 7th-order reference trajectories with pitch feedforward.
+
+\textbf{Challenges.}
+(i) The STEP file has no materials, and several solids were unnamed sub-bodies of bearings and
+carriages; masses had to be assigned by name and checked against datasheets.
+(ii) The CAD pose is not the balanced pose ($\cadoff^\circ$ offset).
+(iii) Designing the observer by the course method gave a loop that looked fine (stable
+eigenvalues, separation principle) but was fragile; the robustness analysis explained why.
+(iv) Quintic reference profiles have a jerk jump at the endpoints, which caused command spikes
+through the pitch feedforward; a 7th-order profile fixed it.
+(v) The integral controller with pure error feedback overshoots by \KrfullOS\%; the reference gain $K_r$
+was needed.
+
+\textbf{What we learned.} Rank tests are binary, but Gramians, modal components and $M_s$
+show how close a system is to losing a property. A non-minimum-phase zero near an unstable
+pole is a hard limit that no controller tuning removes; it has to be addressed by adding a
+sensor. And validating on a model with different structure (torque saturation, speed PI,
+quantization) finds problems that the design model hides.
+
+\textbf{Next steps.}
+(i) Identify $\tau_m$, the rolling loss and the real mass properties on hardware (weigh parts,
+step the speed loop);
+(ii) add yaw control with a differential speed command (MIMO);
+(iii) gain-schedule $K$ with leg height, since the COM-height map shows the stability boundary
+at about $+45\%$;
+(iv) use the leg actuators as extra inputs (MIMO LQR) for jumping or rough terrain;
+(v) port the controller to the embedded computer and compare with this simulation.
+
+%=====================================================================
+\section{Contributions of Team Members}
+%=====================================================================
+\begin{table}[H]
+\centering
+\begin{tabular}{lp{11cm}}
+\toprule
+Member & Contribution \\
+\midrule
+{[Name 1]} & {[e.g. CAD processing, mass properties, modeling]} \\
+{[Name 2]} & {[e.g. analysis of properties, controller and observer design]} \\
+{[Name 3]} & {[e.g. simulations, animation, report and presentation]} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\appendix
+\section{Code}
+All results are reproduced by \texttt{python run\_all.py robot.STEP} (about 6 min) or
+\texttt{python run\_all.py -{}-skip-cad} (reuses the extracted parameters).
+\begin{table}[H]
+\centering\small
+\begin{tabular}{lp{11cm}}
+\toprule
+File & Purpose \\
+\midrule
+\texttt{cad\_mass\_properties.py} & STEP import, mass assignment, lumped parameters (\texttt{params.json}, \texttt{mass\_table.csv})\\
+\texttt{cad\_render.py} & CAD renders and 2D silhouette for the animation\\
+\texttt{model.py} & parameters, nonlinear design model, linearization, transfer functions, truth model\\
+\texttt{controllers.py} & controllability/observability tools, CCF, Gramians, Bass-Gura, LQR, observers, margins\\
+\texttt{design.py} & every design choice (poles, weights, observer noise) in one place\\
+\texttt{analysis.py} & Section 3 and 4 numbers and figures\\
+\texttt{simulate.py} & scenarios S1 to S8 on the truth model\\
+\texttt{animate.py} & MP4/GIF of the implementation test with CAD geometry\\
+\texttt{export\_numbers.py} & writes the LaTeX macros used in this document\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\bibliographystyle{ieeetr}
+\bibliography{references}
+\end{document}

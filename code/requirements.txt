@@ -1,0 +1,8 @@
+numpy>=1.26
+scipy>=1.11
+matplotlib>=3.8
+control>=0.10      # transfer functions / step responses (python-control)
+gmsh>=4.11         # STEP import and mass properties (needs libGLU on Linux)
+shapely>=2.0       # 2D silhouette for the animation
+pillow             # GIF writer
+# ffmpeg on PATH is optional (MP4 export)
